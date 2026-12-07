@@ -1,5 +1,21 @@
 #include <Arduino.h>
 #include "IMU.h"
+#include "MotorPID.h"
+
+// =====================================================================
+//  SLAM bot ESP32 firmware: closed-loop wheel speed control + odometry/IMU
+//
+//  Serial protocol (115200 baud, one command per line):
+//    <rpmL>,<rpmR>          target wheel speeds in RPM (sent by esp32_bridge_node) -> PID mode
+//    PWM,<pwmL>,<pwmR>      open-loop PWM -255..255, bypasses the PID (calibration/testing)
+//    PID,<kp>,<ki>,<kd>,<kff>  set gains for both wheels at runtime (no reflash needed)
+//    RAMP,<rpm_per_s>       set the acceleration limit
+//    TUNE,<0|1>             stream TUNE,<tgtL>,<measL>,<pwmL>,<tgtR>,<measR>,<pwmR> at 50 Hz
+//  Output (~100 Hz):
+//    ODOM,<dA_mm>,<dB_mm>,ax,ay,az,gx,gy,gz,yaw
+//  Failsafe: no valid command for CMD_TIMEOUT_MS -> both wheels ramp to 0.
+//  Motor A = left wheel, Motor B = right wheel (same order as the bridge sends).
+// =====================================================================
 
 // --- IMU Variables ---
 EulerAngles stAngles;
@@ -8,52 +24,50 @@ IMU_ST_SENSOR_DATA_FLOAT stAccelRawData;
 IMU_ST_SENSOR_DATA stMagnRawData;
 
 // --- --- --- Encoder Part --- --- ---
-// Encoder A pin definition 
+// Encoder A pin definition
 const uint16_t AENCA = 35;        // Encoder A input A_C2(B)
 const uint16_t AENCB = 34;        // Encoder A input A_C1(A)
 
-// Encoder B pin definition   
+// Encoder B pin definition
 const uint16_t BENCB = 16;        // Encoder B input B_C2(B)
 const uint16_t BENCA = 27;        // Encoder B input B_C1(A)
 
-// VOLATILE COUNTERS (Declaration that was missing the most)
-volatile long B_wheel_pulse_count = 0;
-volatile long A_wheel_pulse_count  = 0;
+// Cumulative tick counters: only ever incremented/decremented by the ISRs, never reset.
+// Odometry and the speed controller each keep their own "last seen" copy and use the
+// difference, so they can run at different rates without stealing ticks from each other.
+volatile long A_ticks_total = 0;
+volatile long B_ticks_total = 0;
+portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Motor/Encoder constants
-double reduction_ratio = 42;
-int ppr_num = 11;
-const double shaft_ppr = reduction_ratio * ppr_num; // Use 'const' since it's a fixed value
+const double reduction_ratio = 42;
+const int ppr_num = 11;
+const double shaft_ppr = reduction_ratio * ppr_num;   // ticks per wheel revolution (one edge, one channel)
 
-// The distance in mm traveled per one encoder tick
-const float WHEEL_DIAMETER_MM = 85.0; // wheel diameter
-const float WHEEL_CIRCUMFERENCE_MM = PI * WHEEL_DIAMETER_MM; // C = pi*D
-const float MM_PER_TICK = WHEEL_CIRCUMFERENCE_MM / shaft_ppr; 
+const float WHEEL_DIAMETER_MM = 85.0;
+const float WHEEL_CIRCUMFERENCE_MM = PI * WHEEL_DIAMETER_MM;
+const float MM_PER_TICK = WHEEL_CIRCUMFERENCE_MM / shaft_ppr;
+const float TRACK_WIDTH_MM = 150.0;   // distance between the wheel centres (used on the RPi side)
 
-// --- Robot Base Width (for heading calculation) ---
-const float TRACK_WIDTH_MM = 150.0; // Example: Distance between the centers of the two wheels in mm
-
-// Odometry Variables (for sending data)
-float delta_distance_A_mm = 0.0;
-float delta_distance_B_mm = 0.0;
-
-// Encoder Interrupts (IRAM_ATTR ensures fast execution)
 void IRAM_ATTR B_wheel_pulse() {
-  if(digitalRead(BENCA)){
-    B_wheel_pulse_count++;
-  }
-  else{
-    B_wheel_pulse_count--;
-  }
+  portENTER_CRITICAL_ISR(&encoderMux);
+  if (digitalRead(BENCA)) B_ticks_total++;
+  else                    B_ticks_total--;
+  portEXIT_CRITICAL_ISR(&encoderMux);
 }
 
 void IRAM_ATTR A_wheel_pulse() {
-  if(digitalRead(AENCA)){
-    A_wheel_pulse_count++;
-  }
-  else{
-    A_wheel_pulse_count--;
-  }
+  portENTER_CRITICAL_ISR(&encoderMux);
+  if (digitalRead(AENCA)) A_ticks_total++;
+  else                    A_ticks_total--;
+  portEXIT_CRITICAL_ISR(&encoderMux);
+}
+
+void readTicks(long &a, long &b) {
+  portENTER_CRITICAL(&encoderMux);
+  a = A_ticks_total;
+  b = B_ticks_total;
+  portEXIT_CRITICAL(&encoderMux);
 }
 // --- --- --- End Encoder Part --- --- ---
 
@@ -76,13 +90,23 @@ int freq = 100000;
 int channel_A = 5;
 int channel_B = 6;
 
-// Define PWM accuracy, when it is 8, and PWM value is 0-255（2^8-1）
+// Define PWM accuracy, when it is 8, and PWM value is 0-255
 const uint16_t ANALOG_WRITE_BITS = 8;
-// The maximum PWM value
-const uint16_t MAX_PWM = pow(2, ANALOG_WRITE_BITS)-1; // 255
-// The minimum PWM value, due to the poor low-speed characteristics of DC motors, may not reach the motor's rotation threshold.
-const uint16_t MIN_PWM = MAX_PWM/5; // 51 (approx)
+const uint16_t MAX_PWM = (1 << ANALOG_WRITE_BITS) - 1; // 255
+// Deadband: below roughly this PWM the motors don't turn. The PID adds it on top of its output.
+const float DEADBAND_PWM = 40.0;
 
+// --- Control loop settings ---
+const unsigned long CONTROL_PERIOD_US = 20000;   // 50 Hz speed loop
+const unsigned long ODOM_PERIOD_US    = 10000;   // 100 Hz ODOM/IMU packets
+const unsigned long CMD_TIMEOUT_MS    = 500;     // failsafe: stop if the RPi goes quiet
+const unsigned long SERIAL_LINE_TIMEOUT_MS = 5;  // never block the loop long on a partial line
+
+MotorPID pidA, pidB;
+bool openLoop = false;          // true after a PWM,... command until the next RPM command
+float openLoopPwmA = 0, openLoopPwmB = 0;
+bool tuneStream = false;
+unsigned long lastCmdMs = 0;
 
 // --- Function Prototypes ---
 void channel_A_Ctrl(float pwmInputA);
@@ -91,22 +115,18 @@ void processSerialInput();
 // ---------------------------
 
 void setup(){
-  // Initialize Serial Communication
-  Serial.begin(115200); // Standard baud rate for ESP32
+  Serial.begin(115200);
+  Serial.setTimeout(SERIAL_LINE_TIMEOUT_MS);
 
-
-  // --- ENCODER SETUP (MISSING) ---
+  // --- Encoders ---
   pinMode(BENCB , INPUT_PULLUP);
   pinMode(BENCA , INPUT_PULLUP);
   pinMode(AENCB , INPUT_PULLUP);
   pinMode(AENCA , INPUT_PULLUP);
-    
-  // Attach interrupts for quadrature encoders
   attachInterrupt(digitalPinToInterrupt(BENCB), B_wheel_pulse, RISING);
   attachInterrupt(digitalPinToInterrupt(AENCB), A_wheel_pulse, RISING);
 
-  // --- MOTOR SETUP ---
-  // Setting the operating mode of the ESP32 pin used to control the TB6612FNG
+  // --- Motors (TB6612FNG) ---
   pinMode(AIN1, OUTPUT);
   pinMode(AIN2, OUTPUT);
   pinMode(PWMA, OUTPUT);
@@ -114,150 +134,186 @@ void setup(){
   pinMode(BIN2, OUTPUT);
   pinMode(PWMB, OUTPUT);
 
-  // Setting the channel, frequency, and accuracy of the ESP32 pin used for PWM outputs 
   ledcSetup(channel_A, freq, ANALOG_WRITE_BITS);
   ledcAttachPin(PWMA, channel_A);
-
   ledcSetup(channel_B, freq, ANALOG_WRITE_BITS);
   ledcAttachPin(PWMB, channel_B);
 
-  // The pin used to control rotation should be set to a low logic level to stop the motor from rotating, thereby avoiding immediate rotation upon initialization
+  // Motors off at start-up
   digitalWrite(AIN1, LOW);
   digitalWrite(AIN2, LOW);
   digitalWrite(BIN1, LOW);
   digitalWrite(BIN2, LOW);
-  
-  // --- IMU SETUP (MISSING) ---
-  imuInit(); 
+
+  // --- Speed controllers ---
+  pidA.maxPwm = MAX_PWM;  pidA.minPwm = DEADBAND_PWM;
+  pidB.maxPwm = MAX_PWM;  pidB.minPwm = DEADBAND_PWM;
+
+  // --- IMU ---
+  imuInit();
+
+  lastCmdMs = millis();
 }
 
 
-// Motor A control  
+// Motor A control: signed PWM, -255..255 (deadband handled by the PID)
 void channel_A_Ctrl(float pwmInputA){
-  // Round the pwmInput value to the nearest integer
   int pwmIntA = round(pwmInputA);
-  
+
   if(pwmIntA == 0){
     digitalWrite(AIN1, LOW);
     digitalWrite(AIN2, LOW);
-    ledcWrite(channel_A, 0); // Ensure PWM is 0 when motor is stopped
+    ledcWrite(channel_A, 0);
     return;
   }
-
-  // Determine the direction of rotation by determining the positive or negative pwmInput value 
   if(pwmIntA > 0){ // Forward
     digitalWrite(AIN1, LOW);
     digitalWrite(AIN2, HIGH);
-    // constrain() function is for limiting the pwmIntA value between MIN_PWM and MAX_PWM
-    ledcWrite(channel_A, constrain(pwmIntA, MIN_PWM, MAX_PWM));
+    ledcWrite(channel_A, constrain(pwmIntA, 0, MAX_PWM));
   }
   else{ // Reverse
     digitalWrite(AIN1, HIGH);
     digitalWrite(AIN2, LOW);
-    // The absolute value of pwmIntA is constrained between MIN_PWM and MAX_PWM
-    ledcWrite(channel_A, constrain(abs(pwmIntA), MIN_PWM, MAX_PWM));
+    ledcWrite(channel_A, constrain(abs(pwmIntA), 0, MAX_PWM));
   }
 }
 
-// Motor B control  
+// Motor B control: signed PWM, -255..255
 void channel_B_Ctrl(float pwmInputB){
   int pwmIntB = round(pwmInputB);
-  
+
   if(pwmIntB == 0){
     digitalWrite(BIN1, LOW);
     digitalWrite(BIN2, LOW);
-    ledcWrite(channel_B, 0); // Ensure PWM is 0 when motor is stopped
+    ledcWrite(channel_B, 0);
     return;
   }
-
   if(pwmIntB > 0){ // Forward
     digitalWrite(BIN1, LOW);
     digitalWrite(BIN2, HIGH);
-    ledcWrite(channel_B, constrain(pwmIntB, MIN_PWM, MAX_PWM));
+    ledcWrite(channel_B, constrain(pwmIntB, 0, MAX_PWM));
   }
   else{ // Reverse
     digitalWrite(BIN1, HIGH);
     digitalWrite(BIN2, LOW);
-    ledcWrite(channel_B, constrain(abs(pwmIntB), MIN_PWM, MAX_PWM));
+    ledcWrite(channel_B, constrain(abs(pwmIntB), 0, MAX_PWM));
   }
 }
 
-// --- New Function for Serial Input Processing ---
+// Split "x,y,z" into up to maxN floats. Returns how many were parsed.
+int parseFloats(const String &s, float *out, int maxN) {
+  int n = 0, start = 0;
+  while (n < maxN && start <= (int)s.length()) {
+    int comma = s.indexOf(',', start);
+    String tok = (comma == -1) ? s.substring(start) : s.substring(start, comma);
+    tok.trim();
+    if (tok.length() == 0) break;
+    out[n++] = tok.toFloat();
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+  return n;
+}
+
 void processSerialInput() {
-  if (Serial.available()) {
-    // Read the incoming string until a newline character
+  while (Serial.available()) {
     String input = Serial.readStringUntil('\n');
-    input.trim(); // Remove any leading/trailing whitespace
+    input.trim();
+    if (input.length() == 0) continue;
+    float v[4];
 
-    // Find the comma separator
-    int commaIndex = input.indexOf(',');
-    
-    if (commaIndex != -1) {
-      // Extract the speed for Motor A (everything before the comma)
-      String motorA_str = input.substring(0, commaIndex);
-      // Extract the speed for Motor B (everything after the comma)
-      String motorB_str = input.substring(commaIndex + 1);
-
-      // Convert the strings to floating point numbers
-      float speedA = motorA_str.toFloat();
-      float speedB = motorB_str.toFloat();
-
-      // Check if conversion was successful (toFloat() returns 0.0 if invalid, but we need a better check)
-      // A simple check is to see if the original string was not empty and not just whitespace
-      if (motorA_str.length() > 0 && motorB_str.length() > 0) {
-        // Control the motors
-        channel_A_Ctrl(speedA);
-        channel_B_Ctrl(speedB);
-
-        Serial.print("Set Motor A Speed: ");
-        Serial.print(speedA);
-        Serial.print(" | Motor B Speed: ");
-        Serial.println(speedB);
-      } else {
-        Serial.println("Invalid format. Please use 'A,B' (e.g., 255,-128).");
+    if (input.startsWith("PWM,")) {                 // open-loop, for calibration
+      if (parseFloats(input.substring(4), v, 2) == 2) {
+        openLoop = true;
+        openLoopPwmA = constrain(v[0], -(float)MAX_PWM, (float)MAX_PWM);
+        openLoopPwmB = constrain(v[1], -(float)MAX_PWM, (float)MAX_PWM);
+        lastCmdMs = millis();
       }
-    } else {
-      Serial.println("Invalid input. Please separate motor speeds with a comma (',').");
+    } else if (input.startsWith("PID,")) {          // runtime tuning
+      if (parseFloats(input.substring(4), v, 4) == 4) {
+        PIDGains g; g.kp = v[0]; g.ki = v[1]; g.kd = v[2]; g.kff = v[3];
+        pidA.g = g; pidB.g = g;
+        Serial.printf("INFO,PID kp=%.3f ki=%.3f kd=%.3f kff=%.3f\n", g.kp, g.ki, g.kd, g.kff);
+      }
+    } else if (input.startsWith("RAMP,")) {
+      if (parseFloats(input.substring(5), v, 1) == 1 && v[0] > 0) {
+        pidA.maxAccelRpmPerS = v[0]; pidB.maxAccelRpmPerS = v[0];
+        Serial.printf("INFO,RAMP %.1f rpm/s\n", v[0]);
+      }
+    } else if (input.startsWith("TUNE,")) {
+      tuneStream = input.substring(5).toInt() != 0;
+    } else if (parseFloats(input, v, 2) == 2) {     // "<rpmL>,<rpmR>"
+      if (openLoop) { openLoop = false; pidA.reset(); pidB.reset(); }
+      pidA.setCommand(v[0]);
+      pidB.setCommand(v[1]);
+      lastCmdMs = millis();
     }
   }
 }
-// ------------------------------------------------
 
 void loop(){
-  // Check for serial input and process motor speeds
   processSerialInput();
 
-  // --- IMU Data Reading ---
-  imuDataGet(&stAngles, &stGyroRawData, &stAccelRawData, &stMagnRawData);
-  
-  // Define and assign IMU variables (MISSING)
-  float ax = stAccelRawData.X;
-  float ay = stAccelRawData.Y;
-  float az = stAccelRawData.Z;
-  float gx = stGyroRawData.X;
-  float gy = stGyroRawData.Y;
-  float gz = stGyroRawData.Z;
+  // Failsafe: RPi stopped talking -> ramp to standstill (and leave open-loop mode)
+  if (millis() - lastCmdMs > CMD_TIMEOUT_MS) {
+    if (openLoop) { openLoop = false; pidA.reset(); pidB.reset(); }
+    pidA.setCommand(0);
+    pidB.setCommand(0);
+  }
 
-  // --- ENCODER ODOMETRY CALCULATION ---
-  // Read the volatile counts into local variables 
-  long current_ticks_A = A_wheel_pulse_count; // ERROR 1 FIXED: A_wheel_pulse_count is now declared
-  long current_ticks_B = B_wheel_pulse_count; // ERROR 2 FIXED: B_wheel_pulse_count is now declared
-  
-  // Calculate distance traveled for this interval
-  delta_distance_A_mm = (float)current_ticks_A * MM_PER_TICK;
-  delta_distance_B_mm = (float)current_ticks_B * MM_PER_TICK;
-  
-  // Reset pulse count for the next interval
-  A_wheel_pulse_count = 0;
-  B_wheel_pulse_count = 0;
+  unsigned long nowUs = micros();
 
-  // --- OUTPUT COMBINED PACKET ---
-  // Format: ODOM,<delta_dist_A_mm>,<delta_dist_B_mm>,<ax>,<ay>,<az>,<gx>,<gy>,<gz>,<yaw>
-  Serial.printf("ODOM,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
-               delta_distance_A_mm, delta_distance_B_mm, 
-               ax, ay, az, gx, gy, gz, stAngles.yaw); // ERROR 3 FIXED: Changed .Yaw to .yaw
-               
-  // You can keep a small delay here if you want to limit the rate of serial checks, 
-  // but it's generally safe to run the check continuously.
-  delay(10); 
+  // --- 50 Hz wheel speed control ---
+  static unsigned long lastCtrlUs = nowUs;
+  static long ctrlLastA = 0, ctrlLastB = 0;
+  if (nowUs - lastCtrlUs >= CONTROL_PERIOD_US) {
+    float dt = (nowUs - lastCtrlUs) * 1e-6f;
+    lastCtrlUs = nowUs;
+
+    long a, b;
+    readTicks(a, b);
+    long dTa = a - ctrlLastA, dTb = b - ctrlLastB;
+    ctrlLastA = a; ctrlLastB = b;
+
+    float rpmA = (dTa / shaft_ppr) / dt * 60.0f;
+    float rpmB = (dTb / shaft_ppr) / dt * 60.0f;
+
+    float pwmA, pwmB;
+    if (openLoop) {
+      pwmA = openLoopPwmA; pwmB = openLoopPwmB;
+      pidA.measured = rpmA; pidB.measured = rpmB;   // so TUNE still shows the speed
+    } else {
+      pwmA = pidA.update(rpmA, dt);
+      pwmB = pidB.update(rpmB, dt);
+    }
+    channel_A_Ctrl(pwmA);
+    channel_B_Ctrl(pwmB);
+
+    if (tuneStream) {
+      Serial.printf("TUNE,%.1f,%.1f,%.0f,%.1f,%.1f,%.0f\n",
+                    pidA.target, pidA.measured, pwmA, pidB.target, pidB.measured, pwmB);
+    }
+  }
+
+  // --- 100 Hz odometry + IMU packet ---
+  static unsigned long lastOdomUs = nowUs;
+  static long odomLastA = 0, odomLastB = 0;
+  if (nowUs - lastOdomUs >= ODOM_PERIOD_US) {
+    lastOdomUs = nowUs;
+
+    imuDataGet(&stAngles, &stGyroRawData, &stAccelRawData, &stMagnRawData);
+
+    long a, b;
+    readTicks(a, b);
+    float dA_mm = (float)(a - odomLastA) * MM_PER_TICK;
+    float dB_mm = (float)(b - odomLastB) * MM_PER_TICK;
+    odomLastA = a; odomLastB = b;
+
+    // Format: ODOM,<delta_dist_A_mm>,<delta_dist_B_mm>,<ax>,<ay>,<az>,<gx>,<gy>,<gz>,<yaw>
+    Serial.printf("ODOM,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                  dA_mm, dB_mm,
+                  stAccelRawData.X, stAccelRawData.Y, stAccelRawData.Z,
+                  stGyroRawData.X, stGyroRawData.Y, stGyroRawData.Z,
+                  stAngles.yaw);
+  }
 }

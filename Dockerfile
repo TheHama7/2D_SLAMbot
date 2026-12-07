@@ -17,6 +17,9 @@ RUN apt-get update && apt-get install -y \
     ros-humble-robot-state-publisher \
     ros-humble-tf2-tools \
     ros-humble-xacro \
+    ros-humble-joy \
+    ros-humble-teleop-twist-joy \
+    ros-humble-teleop-twist-keyboard \
     build-essential \
     cmake \
     git \

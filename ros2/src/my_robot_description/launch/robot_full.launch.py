@@ -3,7 +3,8 @@ import xacro
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from launch.actions import IncludeLaunchDescription, TimerAction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.conditions import LaunchConfigurationEquals
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 
 def generate_launch_description():
@@ -18,6 +19,14 @@ def generate_launch_description():
     ekf_config = os.path.join(pkg_share, 'config', 'ekf.yaml')
     slam_config = os.path.join(pkg_share, 'config', 'slam_toolbox_config.yaml')
 
+    # --- Launch arguments ---
+    # teleop:=joy      -> 8BitDo gamepad via joy + teleop_twist_joy (default)
+    # teleop:=keyboard -> nothing started here; run teleop_twist_keyboard in its own terminal
+    teleop_arg = DeclareLaunchArgument(
+        'teleop', default_value='joy',
+        description="cmd_vel source: 'joy' (gamepad) or 'keyboard' (run teleop_twist_keyboard yourself)"
+    )
+
     # --- Core robot nodes (NO DELAY) ---
     robot_state_pub = Node(
         package='robot_state_publisher',
@@ -26,8 +35,32 @@ def generate_launch_description():
         output='screen'
     )
 
-   
+    # --- ESP32 link ---
+    # ONE node owns /dev/esp32: cmd_vel -> motor commands, and encoder+IMU packets -> /wheel_odom, /imu/data.
+    # Never start cmdvel_to_esp32 and esp32_odom_node together: two processes reading the same
+    # serial port split the incoming bytes between them and corrupt/lose the ODOM packets.
+    esp32_bridge = Node(
+        package='esp32_bridge',
+        executable='esp32_bridge_node',
+        name='esp32_bridge',
+        output='screen',
+        parameters=[{
+            'port': '/dev/esp32',
+            'baud': 115200
+        }]
+    )
 
+    # --- Gamepad teleop (only when teleop:=joy) ---
+    teleop_joy = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(
+                get_package_share_directory('slambot_teleop'),
+                'launch',
+                'gamepad_teleop.launch.py'
+            )
+        ),
+        condition=LaunchConfigurationEquals('teleop', 'joy')
+    )
 
     ekf_node = Node(
         package='robot_localization',
@@ -70,33 +103,10 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        teleop_arg,
         robot_state_pub,
-        
-        Node(
-            package='esp32_bridge',
-            executable='cmdvel_to_esp32',
-            name='cmdvel_sender',
-            output='screen',
-            parameters=[{
-                'port': '/dev/esp32',
-                'baud': 115200
-            }]
-        ),
-
-        # -------------------------
-        # ESP32 → Odometry + IMU
-        # -------------------------
-        Node(
-            package='esp32_bridge',
-            executable='esp32_odom_node',
-            name='odom_receiver',
-            output='screen',
-            parameters=[{
-                'port': '/dev/esp32',
-                'baud': 115200
-            }]
-        ),
-
+        esp32_bridge,
+        teleop_joy,
         ekf_node,
         rplidar_delayed,
         slam_delayed,

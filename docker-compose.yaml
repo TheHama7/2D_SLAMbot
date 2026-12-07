@@ -11,7 +11,7 @@ services:
       - ROS_DISTRO=humble
       - DISPLAY=${DISPLAY}
     volumes:
-      - ./src:/ros2_ws/src
+      - ./ros2/src:/ros2_ws/src   # source lives in ros2/src (./src does not exist and would mount an empty folder)
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
     devices:
       - /dev:/dev

@@ -20,6 +20,8 @@ class ESP32Bridge(Node):
         self.declare_parameter('baud', 115200)
         self.declare_parameter('wheel_radius', 0.0425)
         self.declare_parameter('wheel_base', 0.15)
+        # NOTE: the ESP32 firmware applies the received number directly as PWM duty
+        # (0..255, open loop), not as a measured RPM. So 'max_rpm' effectively caps PWM.
         self.declare_parameter('max_rpm', 250.0)
         self.declare_parameter('cmd_timeout', 0.5)
 
@@ -52,6 +54,7 @@ class ESP32Bridge(Node):
         self.y = 0.0
         self.yaw = 0.0
         self.last_time = self.get_clock().now()
+        self._partial = b""   # incomplete serial line carried over to the next read
 
         # ---------------- TIMERS ----------------
         self.read_timer = self.create_timer(0.01, self.read_serial)   # 100 Hz
@@ -95,29 +98,47 @@ class ESP32Bridge(Node):
     # SERIAL READ → ODOM + IMU
     # ==========================================================
     def read_serial(self):
-        try:
-            line = self.ser.readline().decode(errors='ignore').strip()
-        except Exception:
-            return
-
-        if line:
-            self.get_logger().info(f"RAW: {line}")
-
-        if not line.startswith("ODOM"):
-            return
-
-        parts = line.split(',')
-        if len(parts) != 10:
-            return
-
-        _, dA, dB, ax, ay, az, gx, gy, gz, imu_yaw = parts
+        # Drain EVERY complete line waiting in the buffer. Reading only one line per
+        # 10 ms tick lets a backlog build up whenever the ESP32 sends slightly faster
+        # than 100 Hz, so odometry would lag further and further behind reality.
+        dA_sum = 0.0
+        dB_sum = 0.0
+        imu_sample = None
+        packets = 0
 
         try:
-            dA = float(dA) / 1000.0
-            dB = float(dB) / 1000.0
-            ax, ay, az = float(ax), float(ay), float(az)
-            gx, gy, gz = float(gx), float(gy), float(gz)
-        except ValueError:
+            while self.ser.in_waiting:
+                raw = self.ser.readline()
+                if not raw.endswith(b"\n"):
+                    # Partial line (rest not arrived yet): keep it for the next tick.
+                    self._partial = getattr(self, '_partial', b"") + raw
+                    break
+                raw = getattr(self, '_partial', b"") + raw
+                self._partial = b""
+                line = raw.decode(errors='ignore').strip()
+                if not line:
+                    continue
+                self.get_logger().debug(f"RAW: {line}")
+
+                if not line.startswith("ODOM"):
+                    continue
+                parts = line.split(',')
+                if len(parts) != 10:
+                    self.get_logger().warn(f"Malformed ODOM packet: {line}", throttle_duration_sec=2.0)
+                    continue
+                _, dA, dB, ax, ay, az, gx, gy, gz, _imu_yaw = parts
+                try:
+                    dA_sum += float(dA) / 1000.0   # mm -> m
+                    dB_sum += float(dB) / 1000.0
+                    imu_sample = tuple(float(v) for v in (ax, ay, az, gx, gy, gz))
+                except ValueError:
+                    continue
+                packets += 1
+        except (serial.SerialException, OSError) as e:
+            self.get_logger().error(f"Serial read failed: {e}", throttle_duration_sec=2.0)
+            return
+
+        if packets == 0:
             return
 
         now = self.get_clock().now()
@@ -128,14 +149,16 @@ class ESP32Bridge(Node):
 
         L = self.get_parameter('wheel_base').value
 
-        vL = dA / dt
-        vR = dB / dt
-        v = 0.5 * (vL + vR)
-        w = (dB - dA) / (L * dt)
+        # Pose from travelled distances (independent of timing), velocity from dt.
+        d_center = 0.5 * (dA_sum + dB_sum)
+        d_yaw = (dB_sum - dA_sum) / L
+        self.x += d_center * math.cos(self.yaw + 0.5 * d_yaw)
+        self.y += d_center * math.sin(self.yaw + 0.5 * d_yaw)
+        self.yaw += d_yaw
 
-        self.yaw += w * dt
-        self.x += v * math.cos(self.yaw) * dt
-        self.y += v * math.sin(self.yaw) * dt
+        v = d_center / dt
+        w = d_yaw / dt
+        ax, ay, az, gx, gy, gz = imu_sample
 
         # ---------------- IMU ----------------
         imu = Imu()

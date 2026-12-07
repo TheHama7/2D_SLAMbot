@@ -20,6 +20,17 @@ const uint16_t BENCA = 27;        // Encoder B input B_C1(A)
 volatile long B_wheel_pulse_count = 0;
 volatile long A_wheel_pulse_count  = 0;
 
+// Spinlock protecting the encoder counters: the ISRs update them, loop() reads + resets them.
+portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Set to 1 to echo every received motor command (for debugging with a serial monitor only).
+// Keep 0 when running with ROS: extra text on the data line just adds noise for the RPi.
+#define SERIAL_DEBUG 0
+
+// Max time Serial.readStringUntil() may block waiting for the rest of a line.
+// Default is 1000 ms, which would freeze the whole loop (odometry + IMU) on a partial line.
+const unsigned long SERIAL_LINE_TIMEOUT_MS = 5;
+
 // Motor/Encoder constants
 double reduction_ratio = 42;
 int ppr_num = 11;
@@ -39,21 +50,25 @@ float delta_distance_B_mm = 0.0;
 
 // Encoder Interrupts (IRAM_ATTR ensures fast execution)
 void IRAM_ATTR B_wheel_pulse() {
+  portENTER_CRITICAL_ISR(&encoderMux);
   if(digitalRead(BENCA)){
     B_wheel_pulse_count++;
   }
   else{
     B_wheel_pulse_count--;
   }
+  portEXIT_CRITICAL_ISR(&encoderMux);
 }
 
 void IRAM_ATTR A_wheel_pulse() {
+  portENTER_CRITICAL_ISR(&encoderMux);
   if(digitalRead(AENCA)){
     A_wheel_pulse_count++;
   }
   else{
     A_wheel_pulse_count--;
   }
+  portEXIT_CRITICAL_ISR(&encoderMux);
 }
 // --- --- --- End Encoder Part --- --- ---
 
@@ -93,6 +108,7 @@ void processSerialInput();
 void setup(){
   // Initialize Serial Communication
   Serial.begin(115200); // Standard baud rate for ESP32
+  Serial.setTimeout(SERIAL_LINE_TIMEOUT_MS); // never block the control loop for long on a partial line
 
 
   // --- ENCODER SETUP (MISSING) ---
@@ -209,15 +225,20 @@ void processSerialInput() {
         channel_A_Ctrl(speedA);
         channel_B_Ctrl(speedB);
 
+#if SERIAL_DEBUG
         Serial.print("Set Motor A Speed: ");
         Serial.print(speedA);
         Serial.print(" | Motor B Speed: ");
         Serial.println(speedB);
-      } else {
+#endif
+      }
+#if SERIAL_DEBUG
+      else {
         Serial.println("Invalid format. Please use 'A,B' (e.g., 255,-128).");
       }
     } else {
       Serial.println("Invalid input. Please separate motor speeds with a comma (',').");
+#endif
     }
   }
 }
@@ -240,16 +261,18 @@ void loop(){
 
   // --- ENCODER ODOMETRY CALCULATION ---
   // Read the volatile counts into local variables 
-  long current_ticks_A = A_wheel_pulse_count; // ERROR 1 FIXED: A_wheel_pulse_count is now declared
-  long current_ticks_B = B_wheel_pulse_count; // ERROR 2 FIXED: B_wheel_pulse_count is now declared
-  
+  // Read AND reset atomically: otherwise an encoder interrupt arriving between the
+  // read and the reset would be wiped out and that tick lost from the odometry.
+  portENTER_CRITICAL(&encoderMux);
+  long current_ticks_A = A_wheel_pulse_count;
+  long current_ticks_B = B_wheel_pulse_count;
+  A_wheel_pulse_count = 0;
+  B_wheel_pulse_count = 0;
+  portEXIT_CRITICAL(&encoderMux);
+
   // Calculate distance traveled for this interval
   delta_distance_A_mm = (float)current_ticks_A * MM_PER_TICK;
   delta_distance_B_mm = (float)current_ticks_B * MM_PER_TICK;
-  
-  // Reset pulse count for the next interval
-  A_wheel_pulse_count = 0;
-  B_wheel_pulse_count = 0;
 
   // --- OUTPUT COMBINED PACKET ---
   // Format: ODOM,<delta_dist_A_mm>,<delta_dist_B_mm>,<ax>,<ay>,<az>,<gx>,<gy>,<gz>,<yaw>

@@ -20,9 +20,10 @@ class ESP32Bridge(Node):
         self.declare_parameter('baud', 115200)
         self.declare_parameter('wheel_radius', 0.0425)
         self.declare_parameter('wheel_base', 0.15)
-        # NOTE: the ESP32 firmware applies the received number directly as PWM duty
-        # (0..255, open loop), not as a measured RPM. So 'max_rpm' effectively caps PWM.
-        self.declare_parameter('max_rpm', 250.0)
+        # The ESP32 runs a closed-loop PID on wheel speed, so these are real wheel RPM targets.
+        # Keep max_rpm at ~80 % of the measured no-load RPM at full PWM, so the PID still has
+        # headroom to correct for load and battery sag (see esp32/PID_TUNING.md).
+        self.declare_parameter('max_rpm', 200.0)
         self.declare_parameter('cmd_timeout', 0.5)
 
         port = self.get_parameter('port').value
